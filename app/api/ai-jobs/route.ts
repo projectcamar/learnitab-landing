@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import OpenAI from 'openai';
+import clientPromise from '@/lib/mongodb';
 
 // This route requires dynamic rendering
 export const dynamic = 'force-dynamic';
@@ -7,12 +7,122 @@ export const dynamic = 'force-dynamic';
 // Route timeout - max 55 seconds (Vercel/Netlify limit is 60s)
 export const maxDuration = 55;
 
-// Initialize OpenAI only when API key is available
-let openai: OpenAI | null = null;
-if (process.env.OPENAI_API_KEY) {
-  openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
+// ==================== AI PROVIDER CONFIGURATION ====================
+// Groq Configuration (Primary - Fast)
+const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL = 'llama-3.1-8b-instant';
+
+// OpenRouter Configuration (Fallback - Reliable)
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
+const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+
+// Fallback model chain for OpenRouter
+const FALLBACK_MODELS = [
+  'openrouter/auto',
+  'liquid/lfm-40b:free',
+  'meta-llama/llama-3-8b-instruct:free',
+  'google/gemma-2-9b-it:free'
+];
+
+// MongoDB Configuration
+const MONGODB_URI = process.env.MONGODB_URI || '';
+
+// ==================== RATE LIMITER ====================
+class RateLimiter {
+  private queue: Array<{ apiCall: () => Promise<any>; resolve: (value: any) => void; reject: (reason?: any) => void }> = [];
+  private processing = false;
+  private minDelay: number;
+  private lastRequestTime = 0;
+
+  constructor(maxRequestsPerMinute = 18) {
+    this.minDelay = Math.ceil((60 * 1000) / maxRequestsPerMinute);
+  }
+
+  async enqueue<T>(apiCall: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ apiCall, resolve, reject });
+      if (!this.processing) this.processQueue();
+    });
+  }
+
+  private async processQueue() {
+    if (this.processing || this.queue.length === 0) return;
+    this.processing = true;
+
+    while (this.queue.length > 0) {
+      const item = this.queue.shift();
+      if (!item) continue;
+
+      const now = Date.now();
+      const delayNeeded = Math.max(0, this.minDelay - (now - this.lastRequestTime));
+      if (delayNeeded > 0) await new Promise(r => setTimeout(r, delayNeeded));
+
+      try {
+        const result = await item.apiCall();
+        this.lastRequestTime = Date.now();
+        item.resolve(result);
+      } catch (error) {
+        item.reject(error);
+      }
+    }
+    this.processing = false;
+  }
+}
+
+const rateLimiter = new RateLimiter(18);
+
+// ==================== AI API CALLS ====================
+async function callGroq(messages: any[], options: { max_tokens?: number; temperature?: number } = {}): Promise<string> {
+  return rateLimiter.enqueue(async () => {
+    const response = await fetch(GROQ_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${GROQ_API_KEY}` },
+      body: JSON.stringify({ model: GROQ_MODEL, messages, max_tokens: options.max_tokens || 2000, temperature: options.temperature || 0.7, stream: false })
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(`Groq API error: ${response.status} ${errData.error?.message || response.statusText}`);
+    }
+    const data = await response.json();
+    return data.choices?.[0]?.message?.content || '';
   });
+}
+
+async function callOpenRouter(messages: any[], model: string, options: { max_tokens?: number; temperature?: number } = {}): Promise<string> {
+  return rateLimiter.enqueue(async () => {
+    const response = await fetch(OPENROUTER_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENROUTER_API_KEY}`, 'HTTP-Referer': 'https://learnitab.com', 'X-Title': 'Learnitab AI Jobs' },
+      body: JSON.stringify({ model, messages, max_tokens: options.max_tokens || 2000, temperature: options.temperature || 0.7 })
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(`OpenRouter API error: ${response.status} ${errData.error?.message || response.statusText}`);
+    }
+    const data = await response.json();
+    return data.choices?.[0]?.message?.content || '';
+  });
+}
+
+async function generateAIResponse(messages: any[], options: { max_tokens?: number; temperature?: number } = {}): Promise<{ text: string; model: string }> {
+  try {
+    console.log('🚀 Trying Groq (llama-3.1-8b-instant)...');
+    const text = await callGroq(messages, options);
+    if (text) { console.log('✅ Groq succeeded'); return { text, model: 'groq' }; }
+    throw new Error('Empty response from Groq');
+  } catch (groqError: any) {
+    console.warn('⚠️ Groq failed:', groqError.message);
+    for (const model of FALLBACK_MODELS) {
+      try {
+        const modelName = model.includes('auto') ? 'auto' : model.split('/')[1]?.split(':')[0] || model;
+        console.log(`🔄 Trying OpenRouter fallback: ${modelName}...`);
+        const text = await callOpenRouter(messages, model, options);
+        if (text) { console.log(`✅ OpenRouter (${modelName}) succeeded`); return { text, model: modelName }; }
+      } catch (orError: any) { console.warn(`⚠️ OpenRouter (${model}) failed:`, orError.message); }
+    }
+    throw new Error('All AI services unavailable. Please try again later.');
+  }
 }
 
 // ==================== BATCHING & CACHING STRATEGY ====================
@@ -25,12 +135,15 @@ interface JobsCache {
 }
 
 let jobsCache: JobsCache | null = null;
+let mentorsCache: JobsCache | null = null; // Reuse interface
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes cache
 const CACHE_STALE_WHILE_REVALIDATE = 10 * 60 * 1000; // 10 minutes stale-while-revalidate
 
 // Flag untuk prevent multiple simultaneous fetches (batching)
 let fetchInProgress = false;
+let mentorsFetchInProgress = false;
 let fetchPromise: Promise<any[]> | null = null;
+let mentorsFetchPromise: Promise<any[]> | null = null;
 
 // ==================== CIRCUIT BREAKER PATTERN ====================
 // Prevents cascading failures by tracking API errors and temporarily disabling failing APIs
@@ -48,7 +161,7 @@ const CIRCUIT_BREAKER_RESET_SUCCESS_COUNT = 2; // Reset after 2 successful calls
 function checkCircuitBreaker(apiName: string): boolean {
   const state = circuitBreakers.get(apiName);
   if (!state) return true; // No state = circuit closed, allow request
-  
+
   if (state.isOpen) {
     const timeSinceLastFailure = Date.now() - state.lastFailureTime;
     if (timeSinceLastFailure > CIRCUIT_BREAKER_TIMEOUT) {
@@ -60,7 +173,7 @@ function checkCircuitBreaker(apiName: string): boolean {
     console.log(`⚠️ Circuit breaker OPEN for ${apiName} (${Math.floor((CIRCUIT_BREAKER_TIMEOUT - timeSinceLastFailure) / 1000)}s remaining)`);
     return false;
   }
-  
+
   return true;
 }
 
@@ -81,10 +194,10 @@ function recordCircuitBreakerFailure(apiName: string) {
     state = { failures: 0, lastFailureTime: 0, isOpen: false };
     circuitBreakers.set(apiName, state);
   }
-  
+
   state.failures++;
   state.lastFailureTime = Date.now();
-  
+
   if (state.failures >= CIRCUIT_BREAKER_THRESHOLD) {
     state.isOpen = true;
     console.error(`🔴 Circuit breaker OPENED for ${apiName} after ${state.failures} failures`);
@@ -98,7 +211,7 @@ function recordCircuitBreakerFailure(apiName: string) {
 function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs: number = 10000): Promise<Response> {
   return Promise.race([
     fetch(url, options),
-    new Promise<Response>((_, reject) => 
+    new Promise<Response>((_, reject) =>
       setTimeout(() => reject(new Error(`Request timeout after ${timeoutMs}ms`)), timeoutMs)
     )
   ]);
@@ -108,7 +221,7 @@ function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs: num
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, operation: string = 'Operation'): Promise<T> {
   return Promise.race([
     promise,
-    new Promise<T>((_, reject) => 
+    new Promise<T>((_, reject) =>
       setTimeout(() => reject(new Error(`${operation} timeout after ${timeoutMs}ms`)), timeoutMs)
     )
   ]);
@@ -122,7 +235,7 @@ async function fetchRemotiveJobs() {
     console.log(`⏭️ Skipping ${apiName} (circuit breaker open)`);
     return [];
   }
-  
+
   try {
     const response = await fetchWithTimeout('https://remotive.com/api/remote-jobs', {}, 8000);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -155,7 +268,7 @@ async function fetchJobicyJobs() {
     console.log(`⏭️ Skipping ${apiName} (circuit breaker open)`);
     return [];
   }
-  
+
   try {
     const response = await fetchWithTimeout('https://jobicy.com/api/v2/remote-jobs?count=50', {}, 8000);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -169,7 +282,7 @@ async function fetchJobicyJobs() {
       description: job.jobDescription,
       url: job.url,
       source: 'Jobicy',
-      salary: job.annualSalaryMin && job.annualSalaryMax 
+      salary: job.annualSalaryMin && job.annualSalaryMax
         ? `${job.salaryCurrency || '$'}${job.annualSalaryMin}-${job.annualSalaryMax}`
         : 'Not specified',
       logo: job.companyLogo,
@@ -190,7 +303,7 @@ async function fetchArbeitnowJobs() {
     console.log(`⏭️ Skipping ${apiName} (circuit breaker open)`);
     return [];
   }
-  
+
   try {
     const response = await fetchWithTimeout('https://www.arbeitnow.com/api/job-board-api', {}, 8000);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -223,7 +336,7 @@ async function fetchRemoteOKJobs() {
     console.log(`⏭️ Skipping ${apiName} (circuit breaker open)`);
     return [];
   }
-  
+
   try {
     const response = await fetchWithTimeout('https://remoteok.com/api?limit=100', {
       headers: {
@@ -233,7 +346,7 @@ async function fetchRemoteOKJobs() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     const jobs = data.slice(1); // Skip metadata
-    
+
     const mappedJobs = jobs.map((job: any) => ({
       id: job.id,
       title: job.position,
@@ -243,7 +356,7 @@ async function fetchRemoteOKJobs() {
       description: job.description,
       url: job.url,
       source: 'RemoteOK',
-      salary: job.salary_min && job.salary_max 
+      salary: job.salary_min && job.salary_max
         ? `$${job.salary_min}-${job.salary_max}`
         : 'Not specified',
       logo: job.company_logo,
@@ -265,7 +378,7 @@ async function fetchWeb3Jobs() {
     console.log(`⏭️ Skipping ${apiName} (circuit breaker open)`);
     return [];
   }
-  
+
   try {
     const response = await fetchWithTimeout('https://web3.career/api/v1/jobs', {}, 8000);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -294,7 +407,7 @@ async function fetchWeb3Jobs() {
 
 async function getAllJobs() {
   console.log('Fetching jobs from all sources...');
-  
+
   const [remotive, jobicy, arbeitnow, remoteok, web3] = await Promise.all([
     fetchRemotiveJobs(),
     fetchJobicyJobs(),
@@ -302,16 +415,16 @@ async function getAllJobs() {
     fetchRemoteOKJobs(),
     fetchWeb3Jobs()
   ]);
-  
+
   const allJobs = [...remotive, ...jobicy, ...arbeitnow, ...remoteok, ...web3];
-  
+
   console.log(`Fetched ${allJobs.length} jobs total:`);
   console.log(`- Remotive: ${remotive.length}`);
   console.log(`- Jobicy: ${jobicy.length}`);
   console.log(`- Arbeitnow: ${arbeitnow.length}`);
   console.log(`- RemoteOK: ${remoteok.length}`);
   console.log(`- Web3: ${web3.length}`);
-  
+
   return allJobs;
 }
 
@@ -319,20 +432,20 @@ async function getAllJobs() {
 // This function implements batching and caching to avoid fetching from APIs on every request
 async function getCachedJobsWithBatching(): Promise<any[]> {
   const now = Date.now();
-  
+
   // 1. CHECK CACHE: If cache is fresh, return immediately
   if (jobsCache && now < jobsCache.expiresAt) {
     console.log(`✅ Cache HIT - Using cached jobs (age: ${Math.floor((now - jobsCache.timestamp) / 1000)}s)`);
     return jobsCache.data;
   }
-  
+
   // 2. STALE-WHILE-REVALIDATE: If cache is stale but within revalidate window
   if (jobsCache && now < jobsCache.timestamp + CACHE_STALE_WHILE_REVALIDATE) {
     console.log(`⚠️ Cache STALE - Returning stale data while revalidating in background`);
-    
+
     // Return stale data immediately
     const staleData = jobsCache.data;
-    
+
     // Trigger background revalidation (fire-and-forget)
     if (!fetchInProgress) {
       fetchInProgress = true;
@@ -351,16 +464,16 @@ async function getCachedJobsWithBatching(): Promise<any[]> {
           fetchPromise = null;
         });
     }
-    
+
     return staleData;
   }
-  
+
   // 3. BATCHING: If fetch is already in progress, wait for it
   if (fetchInProgress && fetchPromise) {
     console.log(`⏳ Fetch in progress - Batching request (waiting for existing fetch)`);
     return fetchPromise;
   }
-  
+
   // 4. CACHE MISS: Fetch fresh data
   console.log(`❌ Cache MISS - Fetching fresh jobs from all APIs`);
   fetchInProgress = true;
@@ -378,69 +491,120 @@ async function getCachedJobsWithBatching(): Promise<any[]> {
       fetchInProgress = false;
       fetchPromise = null;
     });
-  
+
   return fetchPromise;
 }
 
-// RAG: Filter and rank jobs based on relevance to user query
-// Returns top N most relevant jobs to minimize payload size
-function filterRelevantJobs(jobs: any[], userQuery: string, limit: number = 20): any[] {
-  // Extract keywords from user query
+// Fetch mentors from MongoDB
+async function getAllMentors(): Promise<any[]> {
+  try {
+    if (!clientPromise) {
+      console.warn('❌ MongoDB clientPromise is null');
+      return [];
+    }
+    const client = await clientPromise;
+    const db = client.db(process.env.MONGODB_DB_NAME as string);
+
+    const mentors = await db.collection('mentors').find({}).toArray();
+    console.log(`✅ Fetched ${mentors.length} mentors from DB`);
+
+    return mentors.map((m: any) => ({
+      _id: m._id,
+      title: m.title,
+      company: m.company || m.labels?.Organization || '',
+      location: m.location || 'Remote',
+      image: m.image,
+      linkedin: m.linkedin,
+      instagram: m.instagram,
+      experience: m.experience,
+      education: m.education,
+      labels: m.labels,
+      category: 'mentors',
+      source: 'Learnitab'
+    }));
+  } catch (err) {
+    console.error('❌ Error fetching mentors from DB:', err);
+    return [];
+  }
+}
+
+async function getCachedMentorsWithBatching(): Promise<any[]> {
+  const now = Date.now();
+  if (mentorsCache && now < mentorsCache.expiresAt) return mentorsCache.data;
+
+  if (mentorsCache && now < mentorsCache.timestamp + CACHE_STALE_WHILE_REVALIDATE) {
+    if (!mentorsFetchInProgress) {
+      mentorsFetchInProgress = true;
+      getAllMentors().then(fresh => {
+        mentorsCache = { data: fresh, timestamp: Date.now(), expiresAt: Date.now() + CACHE_TTL };
+      }).finally(() => { mentorsFetchInProgress = false; });
+    }
+    return mentorsCache.data;
+  }
+
+  if (mentorsFetchInProgress && mentorsFetchPromise) return mentorsFetchPromise;
+
+  mentorsFetchInProgress = true;
+  mentorsFetchPromise = getAllMentors()
+    .then(mentors => {
+      mentorsCache = { data: mentors, timestamp: Date.now(), expiresAt: Date.now() + CACHE_TTL };
+      return mentors;
+    })
+    .finally(() => {
+      mentorsFetchInProgress = false;
+      mentorsFetchPromise = null;
+    });
+
+  return mentorsFetchPromise;
+}
+
+// RAG: Filter and rank items based on relevance to user query
+function filterRelevantData(items: any[], userQuery: string, limit: number = 20): any[] {
   const queryLower = userQuery.toLowerCase();
   const keywords = queryLower
     .replace(/[^\w\s]/g, ' ')
     .split(/\s+/)
     .filter(word => word.length > 2 && !['the', 'and', 'for', 'are', 'with', 'looking', 'need', 'want', 'show', 'find', 'get'].includes(word));
-  
-  console.log(`Filtering jobs with keywords: ${keywords.join(', ')}`);
-  
-  // Score each job based on relevance
-  const scoredJobs = jobs.map(job => {
+
+  const scoredItems = items.map(item => {
     let score = 0;
-    const titleLower = (job.title || '').toLowerCase();
-    const descLower = (job.description || '').toLowerCase().substring(0, 500);
-    const companyLower = (job.company || '').toLowerCase();
-    const tagsLower = (job.tags || []).join(' ').toLowerCase();
-    
-    // Higher weight for title matches
+    const titleLower = (item.title || '').toLowerCase();
+    const descLower = (item.description || item.body || '').toLowerCase().substring(0, 500);
+    const companyLower = (item.company || '').toLowerCase();
+
+    // Keywords matching
     keywords.forEach(keyword => {
       if (titleLower.includes(keyword)) score += 10;
       if (companyLower.includes(keyword)) score += 5;
       if (descLower.includes(keyword)) score += 3;
-      if (tagsLower.includes(keyword)) score += 4;
     });
-    
-    // Bonus for common tech keywords
-    const techKeywords = ['senior', 'junior', 'lead', 'principal', 'staff', 'developer', 'engineer', 'designer', 'manager', 'remote', 'full-time', 'part-time'];
-    techKeywords.forEach(tech => {
-      if (queryLower.includes(tech) && titleLower.includes(tech)) score += 8;
-    });
-    
-    // Boost recent jobs slightly
-    const daysSincePosted = job.date ? (Date.now() - new Date(job.date).getTime()) / (1000 * 60 * 60 * 24) : 30;
-    if (daysSincePosted < 7) score += 2;
-    else if (daysSincePosted < 14) score += 1;
-    
-    return { ...job, relevanceScore: score };
+
+    // Specific logic for jobs
+    if (item.category !== 'mentors') {
+      const tagsLower = (item.tags || []).join(' ').toLowerCase();
+      keywords.forEach(k => { if (tagsLower.includes(k)) score += 4; });
+    } else {
+      // Specific logic for mentors (topics, organization)
+      const topics = (item.labels?.['Mentoring Topic'] || []).join(' ').toLowerCase();
+      keywords.forEach(k => { if (topics.includes(k)) score += 6; });
+    }
+
+    return { ...item, relevanceScore: score };
   });
-  
-  // Sort by score and return top results
-  const topJobs = scoredJobs
-    .filter(job => job.relevanceScore > 0)
+
+  const topItems = scoredItems
+    .filter(item => item.relevanceScore > 0)
     .sort((a, b) => b.relevanceScore - a.relevanceScore)
     .slice(0, limit);
-  
-  console.log(`Filtered to ${topJobs.length} most relevant jobs (scores: ${topJobs.slice(0, 5).map(j => j.relevanceScore).join(', ')})`);
-  
-  // If we don't have enough relevant jobs, add some random jobs to reach a minimum
-  if (topJobs.length < 10) {
-    const remainingJobs = scoredJobs
-      .filter(job => !topJobs.includes(job))
-      .slice(0, Math.min(20, jobs.length - topJobs.length));
-    return [...topJobs, ...remainingJobs];
+
+  if (topItems.length < 5 && items.length > 0) {
+    const remaining = scoredItems
+      .filter(item => !topItems.includes(item))
+      .slice(0, 10);
+    return [...topItems, ...remaining];
   }
-  
-  return topJobs;
+
+  return topItems;
 }
 
 export async function POST(request: NextRequest) {
@@ -452,176 +616,98 @@ export async function POST(request: NextRequest) {
     } catch (parseError: any) {
       console.error('Failed to parse request body:', parseError);
       return NextResponse.json(
-        { 
+        {
           error: 'Invalid request format',
           errorType: 'invalid_request',
-          message: 'Unable to parse your request. If your message is very long, try a shorter one.' 
+          message: 'Unable to parse your request. If your message is very long, try a shorter one.'
         },
         { status: 400 }
       );
     }
-    
+
     const { message, conversationHistory, allJobs: providedJobs } = body;
 
     // Validate required fields
     if (!message || typeof message !== 'string') {
       return NextResponse.json(
-        { 
+        {
           error: 'Message is required',
           errorType: 'invalid_request',
-          message: 'Please provide a valid message.' 
+          message: 'Please provide a valid message.'
         },
         { status: 400 }
       );
     }
 
-    // Check if OpenAI API key is configured
-    if (!process.env.OPENAI_API_KEY || !openai) {
-      console.error('OpenAI API key is not configured');
-      return NextResponse.json(
-        { 
-          error: 'OpenAI API key not configured', 
-          errorType: 'missing_api_key',
-          message: 'The AI assistant is not configured properly. Please contact support or try again later.' 
-        },
-        { status: 500 }
-      );
-    }
+    // AI is now configured with hardcoded keys - no environment variable check needed
 
     // Use provided jobs from client if available, otherwise fetch from APIs WITH BATCHING & CACHING
     let allJobs = [];
-    let jobsFetchedSuccessfully = false;
+    let allMentors = [];
     try {
-      allJobs = providedJobs && providedJobs.length > 0 ? providedJobs : await getCachedJobsWithBatching();
-      jobsFetchedSuccessfully = allJobs.length > 0;
-      
-      // If no jobs were fetched, provide a fallback response instead of error
-      if (allJobs.length === 0) {
-        console.warn('No jobs available from any source - using fallback response');
-        
-        // Instead of returning an error, provide a helpful fallback message
-        const fallbackMessage = `I apologize, but I'm currently unable to fetch job listings from our partner sites. This could be due to:\n\n` +
-          `• **Temporary API unavailability** - The job boards might be experiencing high traffic\n` +
-          `• **Network connectivity issues** - There might be a temporary connection problem\n` +
-          `• **Rate limiting** - We may have reached temporary API limits\n\n` +
-          `**What you can do:**\n` +
-          `• Wait a few minutes and try again\n` +
-          `• Visit these job boards directly:\n` +
-          `  - [Remotive](https://remotive.com)\n` +
-          `  - [RemoteOK](https://remoteok.com)\n` +
-          `  - [We Work Remotely](https://weworkremotely.com)\n` +
-          `• Try a different search query when the service is back\n\n` +
-          `I'll be ready to help you search through thousands of jobs once the connection is restored! 🚀`;
-        
-        return NextResponse.json({
-          message: fallbackMessage,
-          jobCards: [],
-          totalJobsAvailable: 0,
-          relevantJobsCount: 0,
-          fallbackMode: true
-        });
-      }
-    } catch (jobFetchError) {
-      console.error('Error fetching jobs:', jobFetchError);
-      // Continue with empty jobs array and provide fallback
-      allJobs = [];
-      jobsFetchedSuccessfully = false;
+      [allJobs, allMentors] = await Promise.all([
+        providedJobs && providedJobs.length > 0 ? Promise.resolve(providedJobs) : getCachedJobsWithBatching(),
+        getCachedMentorsWithBatching()
+      ]);
+    } catch (fetchError) {
+      console.error('Error fetching data:', fetchError);
     }
-    
-    // ==================== RAG APPROACH ====================
-    // Filter jobs based on user query to reduce payload size
-    // Combined with BATCHING & CACHING above:
-    // - BEFORE: Every request fetches 150+ jobs from 5 APIs (slow, expensive)
-    // - AFTER: Use cached jobs (5min TTL) + RAG filtering (fast, efficient)
-    // Result: Only 20 most relevant jobs sent to OpenAI
-    const relevantJobs = filterRelevantJobs(allJobs, message, 20);
-    console.log(`RAG: Reduced from ${allJobs.length} to ${relevantJobs.length} relevant jobs`);
-    
-    // Create a compact summary of relevant jobs for the AI (optimized for minimal payload size)
-    const jobsSummary = relevantJobs.map((job: any, index: number) => ({
-      id: index,
-      title: job.title,
-      company: job.company,
-      location: job.location,
-      type: job.type,
-      source: job.source,
-      salary: job.salary,
-      url: job.url,
-      // Reduced description length from 400 to 200 chars to minimize payload
-      description: job.description ? job.description.substring(0, 200) + '...' : 'No description',
-      // Only include tags if they exist and limit to first 3
-      tags: job.tags ? job.tags.slice(0, 3) : []
+
+    // Filter relevant data
+    const relevantJobs = filterRelevantData(allJobs, message, 15);
+    const relevantMentors = filterRelevantData(allMentors, message, 10);
+
+    // Prepare summaries
+    const jobsSummary = relevantJobs.map((j: any) => ({
+      title: j.title, company: j.company, location: j.location, type: j.type, source: j.source, salary: j.salary, url: j.url
+    }));
+
+    const mentorsSummary = relevantMentors.map((m: any) => ({
+      name: m.title,
+      organization: m.company,
+      field: m.labels?.Field,
+      topics: m.labels?.['Mentoring Topic'] ? m.labels['Mentoring Topic'].join(', ') : ''
     }));
 
     // Prepare messages for OpenAI
     const messages: any[] = [
       {
         role: 'system',
-        content: `You are an AI job search assistant helping users find their perfect remote job opportunity. You have access to job listings from multiple sources: Remotive, Jobicy, Arbeitnow, RemoteOK, and Web3.career.
+        content: `You are an AI assistant for Learnitab, helping users find remote jobs and expert mentors.
 
-**IMPORTANT: The jobs shown below have been pre-filtered using RAG (Retrieval Augmented Generation) based on the user's query. These are the MOST RELEVANT jobs from thousands of listings. You're seeing only the top matches.**
+**CAPABILITIES:**
+1. Recommend remote jobs (from Remotive, RemoteOK, Jobicy, etc.)
+2. Recommend professional mentors for career guidance.
 
-Your capabilities:
-1. Analyze user preferences and requirements
-2. Search and filter through the pre-filtered relevant job listings
-3. Provide personalized job recommendations with FULL details
-4. Answer questions about job opportunities
-5. Help users understand job market trends
+**FORMATTING RULES:**
+Use **bold** for key info and bullet points for lists.
 
-CRITICAL FORMATTING INSTRUCTIONS:
-
-**MARKDOWN FORMATTING:**
-- Use **bold** for emphasis on important points (e.g., **3-5 years experience**, **remote-first**)
-- Use *italic* for subtle emphasis or notes
-- Use bullet points (•) or numbered lists for clarity
-- Use proper paragraphs for readability
-- Make your responses visually engaging with proper formatting!
-
-**JOB RECOMMENDATIONS:**
-When recommending jobs, you MUST format them as interactive cards:
-
-🎯 I found **[X] jobs** that match your criteria:
-
+**JOB CARDS:**
+Wrap job recommendations in [JOB_CARD] tags:
 [JOB_CARD]
-Title: [Job Title]
-Company: [Company Name]
+Title: [Title]
+Company: [Company]
 Location: [Location]
-Type: [Job Type]
+Type: [Type]
 Salary: [Salary]
 Source: [Source]
 Apply: [URL]
 [/JOB_CARD]
 
-**IMPORTANT RULES:**
-- Use the EXACT format above for each job
-- Include ALL available details (title, company, location, type, salary, source, url)
-- Always wrap job details in [JOB_CARD] tags
-- Be conversational and use **markdown formatting** in your explanations
-- Explain **WHY** these jobs are good matches with **bold** highlights
-- Use bullet points for listing requirements or benefits
+**MENTOR CARDS:**
+Wrap mentor recommendations in [MENTOR_CARD] tags:
+[MENTOR_CARD]
+Name: [Name]
+Organization: [Organization]
+Field: [Field]
+Topics: [Topics]
+[/MENTOR_CARD]
 
-**Example Response Format:**
-"Great! I found **5 business analyst positions** that match your criteria. Here's why they're good fits:
+**CONTEXT:**
+Jobs matching query: ${JSON.stringify(jobsSummary)}
+Mentors matching query: ${JSON.stringify(mentorsSummary)}
 
-• **Strong match for your skills** - These roles require analytical thinking
-• **Remote-first companies** - All positions are 100% remote
-• **Competitive compensation** - Salary ranges from $70k-$120k
-
-[JOB_CARD sections here]
-
-Would you like me to find more positions or refine the search based on **specific criteria** like salary range or company size?"
-
-Available jobs database:
-${JSON.stringify(jobsSummary, null, 2)}
-
-When a user asks for jobs:
-1. Search the database for matching jobs
-2. Select 3-5 best matches
-3. Format them using [JOB_CARD] tags
-4. Explain why they're good fits using **markdown formatting**
-5. Ask if they want to see more or refine the search
-
-Be conversational, friendly, and helpful with **proper markdown formatting**!`
+Always provide a brief explanation of why you recommended these specific items.`
       },
       ...conversationHistory.map((msg: any) => ({
         role: msg.role,
@@ -633,128 +719,100 @@ Be conversational, friendly, and helpful with **proper markdown formatting**!`
       }
     ];
 
-    // Call OpenAI API with timeout (30 seconds max)
+    // Call AI with Groq + OpenRouter fallback chain
     let aiResponse;
     try {
-      // Create the completion request
-      const completionPromise = openai.chat.completions.create(
-        {
-          model: 'gpt-4o',
-          messages: messages,
-          temperature: 0.7,
-          max_tokens: 2000,
-        },
-        {
-          timeout: 30000, // 30 second timeout in options parameter
-        }
+      const aiResult = await withTimeout(
+        generateAIResponse(messages, { max_tokens: 2000, temperature: 0.7 }),
+        35000,
+        'AI API call'
       );
-      
-      // Add additional timeout wrapper for safety
-      const completion = await withTimeout(
-        completionPromise,
-        35000, // 35 seconds total (5s buffer)
-        'OpenAI API call'
-      );
-      
-      aiResponse = completion.choices[0].message.content;
-      
+      aiResponse = aiResult.text;
+      console.log(`✅ AI response generated using: ${aiResult.model}`);
+
       if (!aiResponse) {
-        throw new Error('Empty response from OpenAI');
+        throw new Error('Empty response from AI');
       }
-    } catch (openaiError: any) {
-      console.error('OpenAI API error:', openaiError);
-      
-      // Check for specific OpenAI errors
-      if (openaiError.status === 401) {
+    } catch (aiError: any) {
+      console.error('AI API error:', aiError);
+
+      if (aiError.message?.includes('timeout')) {
         return NextResponse.json(
-          { 
-            error: 'Invalid OpenAI API key',
-            errorType: 'invalid_api_key',
-            message: 'The AI service is not configured correctly. Please contact support.' 
-          },
-          { status: 401 }
-        );
-      } else if (openaiError.status === 429) {
-        return NextResponse.json(
-          { 
-            error: 'Rate limit exceeded',
-            errorType: 'rate_limit',
-            message: 'Too many requests. Please wait a moment and try again.' 
-          },
-          { status: 429 }
-        );
-      } else if (openaiError.code === 'ENOTFOUND' || openaiError.code === 'ECONNREFUSED') {
-        return NextResponse.json(
-          { 
-            error: 'Network error',
-            errorType: 'network_error',
-            message: 'Unable to connect to the AI service. Please check your internet connection and try again.' 
-          },
-          { status: 503 }
-        );
-      } else if (openaiError.message?.includes('timeout')) {
-        return NextResponse.json(
-          { 
-            error: 'Request timeout',
-            errorType: 'timeout',
-            message: 'The AI service took too long to respond. Please try again with a simpler query or try again later.' 
-          },
+          { error: 'Request timeout', errorType: 'timeout', message: 'The AI service took too long. Please try again.' },
           { status: 504 }
         );
       }
-      
-      // Generic OpenAI error
+
       return NextResponse.json(
-        { 
-          error: 'AI service error',
-          errorType: 'openai_error',
-          message: 'The AI assistant encountered an error. Please try again later.',
-          details: openaiError.message 
-        },
+        { error: 'AI service error', errorType: 'ai_error', message: aiError.message || 'AI assistant error. Please try again.' },
         { status: 500 }
       );
     }
 
-    // Parse job cards from AI response and enrich with full job data
-    const jobCardRegex = /\[JOB_CARD\]([\s\S]*?)\[\/JOB_CARD\]/g;
+    // Parse job cards
     const jobCards = [];
-    let match;
-    
-    while ((match = jobCardRegex.exec(aiResponse || '')) !== null) {
-      const cardContent = match[1];
-      const titleMatch = cardContent.match(/Title:\s*(.+?)\n/);
-      const companyMatch = cardContent.match(/Company:\s*(.+?)\n/);
-      
-      if (titleMatch && companyMatch) {
-        const title = titleMatch[1].trim();
-        const company = companyMatch[1].trim();
-        
-        // Find the actual job from the relevant jobs (RAG filtered list)
-        const actualJob = relevantJobs.find((job: any) => 
-          job.title.toLowerCase().includes(title.toLowerCase()) &&
-          job.company.toLowerCase().includes(company.toLowerCase())
-        );
-        
-        if (actualJob) {
-          jobCards.push(actualJob);
-        }
+    const jobRegex = /\[JOB_CARD\]([\s\S]*?)\[\/JOB_CARD\]/g;
+    let jobMatch;
+    while ((jobMatch = jobRegex.exec(aiResponse || '')) !== null) {
+      const content = jobMatch[1];
+      // Strip markdown bold ** from title/company for matching
+      let title = content.match(/Title:\s*(.+?)\n/)?.[1]?.trim() || '';
+      let company = content.match(/Company:\s*(.+?)\n/)?.[1]?.trim() || '';
+
+      title = title.replace(/\*\*/g, '');
+      company = company.replace(/\*\*/g, '');
+
+      console.log(`🔍 Matching Job - Parsed: "${title}" at "${company}"`);
+
+      const actual = relevantJobs.find(j => {
+        const matchTitle = j.title.toLowerCase().includes(title.toLowerCase()) || title.toLowerCase().includes(j.title.toLowerCase());
+        const matchCompany = j.company.toLowerCase().includes(company.toLowerCase()) || company.toLowerCase().includes(j.company.toLowerCase());
+        return matchTitle && matchCompany;
+      });
+
+      if (actual) {
+        console.log(`✅ Found match: ${actual.title}`);
+        jobCards.push(actual);
+      } else {
+        console.log(`❌ No match found in relevantJobs for title: "${title}", company: "${company}"`);
       }
+    }
+
+    // Parse mentor cards
+    const mentorCards = [];
+    const mentorRegex = /\[MENTOR_CARD\]([\s\S]*?)\[\/MENTOR_CARD\]/g;
+    let mentorMatch;
+    while ((mentorMatch = mentorRegex.exec(aiResponse || '')) !== null) {
+      const content = mentorMatch[1];
+      let name = content.match(/Name:\s*(.+?)\n/)?.[1]?.trim() || '';
+      let org = content.match(/Organization:\s*(.+?)\n/)?.[1]?.trim() || '';
+
+      name = name.replace(/\*\*/g, '');
+      org = org.replace(/\*\*/g, '');
+
+      const actual = relevantMentors.find(m =>
+        m.title.toLowerCase().includes(name.toLowerCase()) &&
+        m.company.toLowerCase().includes(org.toLowerCase())
+      );
+      if (actual) mentorCards.push(actual);
     }
 
     return NextResponse.json({
       message: aiResponse,
       jobCards: jobCards,
+      mentorCards: mentorCards,
       totalJobsAvailable: allJobs.length,
-      relevantJobsCount: relevantJobs.length
+      relevantJobsCount: relevantJobs.length,
+      totalMentorsAvailable: allMentors.length
     });
 
   } catch (error: any) {
     console.error('Error in AI Jobs API:', error);
-    
+
     // Determine error type
     let errorType = 'unknown_error';
     let errorMessage = 'An unexpected error occurred. Please try again.';
-    
+
     if (error.message?.includes('JSON')) {
       errorType = 'invalid_request';
       errorMessage = 'Invalid request format. Please try again.';
@@ -762,13 +820,13 @@ Be conversational, friendly, and helpful with **proper markdown formatting**!`
       errorType = 'network_error';
       errorMessage = 'Network connection error. Please check your internet connection.';
     }
-    
+
     return NextResponse.json(
-      { 
+      {
         error: error.message || 'Failed to process request',
         errorType: errorType,
         message: errorMessage,
-        details: error.stack 
+        details: error.stack
       },
       { status: 500 }
     );
@@ -780,7 +838,7 @@ Be conversational, friendly, and helpful with **proper markdown formatting**!`
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const healthCheck = searchParams.get('health') === 'true';
-  
+
   // Health check mode - return system status
   if (healthCheck) {
     const circuitBreakerStatus = Array.from(circuitBreakers.entries()).map(([api, state]) => ({
@@ -789,7 +847,7 @@ export async function GET(request: NextRequest) {
       failures: state.failures,
       lastFailure: state.lastFailureTime ? new Date(state.lastFailureTime).toISOString() : null
     }));
-    
+
     return NextResponse.json({
       status: 'healthy',
       timestamp: new Date().toISOString(),
@@ -803,14 +861,16 @@ export async function GET(request: NextRequest) {
         hasData: false
       },
       circuitBreakers: circuitBreakerStatus.length > 0 ? circuitBreakerStatus : 'All APIs healthy',
-      openaiConfigured: !!process.env.OPENAI_API_KEY
+      aiProvider: 'Groq + OpenRouter (fallback)',
+      groqConfigured: !!GROQ_API_KEY,
+      openrouterConfigured: !!OPENROUTER_API_KEY
     });
   }
-  
+
   // Regular GET - fetch jobs
   try {
     const allJobs = await getCachedJobsWithBatching();
-    
+
     const response = NextResponse.json({
       jobs: allJobs,
       totalCount: allJobs.length,
@@ -820,12 +880,12 @@ export async function GET(request: NextRequest) {
         expiresIn: Math.floor((jobsCache.expiresAt - Date.now()) / 1000)
       } : null
     });
-    
+
     // Add cache headers for client-side caching
     response.headers.set('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
     response.headers.set('CDN-Cache-Control', 'public, s-maxage=300');
     response.headers.set('Vercel-CDN-Cache-Control', 'public, s-maxage=300');
-    
+
     return response;
   } catch (error: any) {
     console.error('Error fetching jobs:', error);

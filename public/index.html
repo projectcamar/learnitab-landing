@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html>
+
 <head>
     <title>Learnitab</title>
     <!-- External Dependencies -->
@@ -7,10 +8,272 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/1.20.3/TweenMax.min.js"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/4.0.0/css/bootstrap.css" rel="stylesheet">
     <!-- Add Plus Jakarta Sans font -->
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+        rel="stylesheet">
     <!-- Add FontAwesome CDN -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    
+
+    <!-- AIService - Centralized AI logic for Learnitab Study AI -->
+    <script>
+        /**
+         * AIService - Centralized AI logic for Learnitab Study AI
+         * Handles requests to Groq and OpenRouter with fallback mechanism.
+         */
+        (function () {
+            // Prevent multiple definitions
+            if (window.AIService) return;
+
+            /**
+             * Rate Limiter - Prevents excessive API calls
+             * Queues requests and adds delays to comply with OpenRouter's 20 req/min limit
+             */
+            class RateLimiter {
+                constructor(maxRequestsPerMinute = 18) { // Conservative: 18/min instead of 20
+                    this.queue = [];
+                    this.processing = false;
+                    this.minDelay = Math.ceil((60 * 1000) / maxRequestsPerMinute); // ~3.3 seconds
+                    this.lastRequestTime = 0;
+                }
+
+                async enqueue(apiCall) {
+                    return new Promise((resolve, reject) => {
+                        this.queue.push({ apiCall, resolve, reject });
+                        if (!this.processing) {
+                            this.processQueue();
+                        }
+                    });
+                }
+
+                async processQueue() {
+                    if (this.processing || this.queue.length === 0) return;
+
+                    this.processing = true;
+
+                    while (this.queue.length > 0) {
+                        const { apiCall, resolve, reject } = this.queue.shift();
+
+                        // Calculate delay needed to respect rate limit
+                        const now = Date.now();
+                        const timeSinceLastRequest = now - this.lastRequestTime;
+                        const delayNeeded = Math.max(0, this.minDelay - timeSinceLastRequest);
+
+                        if (delayNeeded > 0) {
+                            await new Promise(r => setTimeout(r, delayNeeded));
+                        }
+
+                        try {
+                            const result = await apiCall();
+                            this.lastRequestTime = Date.now();
+                            resolve(result);
+                        } catch (error) {
+                            reject(error);
+                        }
+                    }
+
+                    this.processing = false;
+                }
+            }
+
+            // Global rate limiter instance
+            const rateLimiter = new RateLimiter(18); // 18 requests per minute
+
+            // Context cache - stores website analysis to avoid redundant calls
+            // Key: domain, Value: { context: string, timestamp: number }
+            const contextCache = new Map();
+            const CONTEXT_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+            const AIService = {
+                // IMPORTANT: In production, these should be handled securely.
+                // For direct client-side usage, provide keys via config or environment injection.
+                GROQ_API_KEY: '',
+                GROQ_API_URL: 'https://api.groq.com/openai/v1/chat/completions',
+                GROQ_MODEL: 'llama-3.1-8b-instant',
+
+                OPENROUTER_API_KEY: '',
+                OPENROUTER_API_URL: 'https://openrouter.ai/api/v1/chat/completions',
+                OPENROUTER_MODEL: 'openrouter/auto', // Will auto-select best free model
+
+                /**
+                 * Specialized method for high-context analysis.
+                 * Uses high-context free models from OpenRouter.
+                 */
+                async analyzeContext(systemPrompt, userPrompt, onFeedback = null) {
+                    // Check cache first (based on domain)
+                    const domain = window.location.hostname;
+                    const cached = contextCache.get(domain);
+                    if (cached && (Date.now() - cached.timestamp < CONTEXT_CACHE_TTL)) {
+                        console.log('Using cached context for', domain);
+                        if (onFeedback) onFeedback('Using cached analysis...');
+                        return { text: cached.context, model: 'cached' };
+                    }
+
+                    // High-context truncation limit (100k chars for safety)
+                    const safeUserPrompt = this.truncatePrompt(userPrompt, 100000);
+
+                    // Preferred high-context free models
+                    const models = [
+                        'stepfun/step-3.5-flash:free',
+                        'qwen/qwen3-next-80b-a3b-instruct:free',
+                        'google/gemma-3-27b:free'
+                    ];
+
+                    let lastError = null;
+                    for (const model of models) {
+                        try {
+                            const modelName = model.split('/')[1].split(':')[0];
+                            if (onFeedback) onFeedback(`Deep Analysis: ${modelName}...`);
+                            const text = await this.callOpenRouter(systemPrompt, safeUserPrompt, { model });
+
+                            // Cache the result
+                            contextCache.set(domain, { context: text, timestamp: Date.now() });
+                            return { text, model: modelName };
+                        } catch (error) {
+                            console.warn(`Analysis failed with ${model}:`, error);
+                            lastError = error;
+                        }
+                    }
+
+                    // Final fallback: use regular generateText (Groq + fallbacks)
+                    console.warn('All specialized context models failed, using regular generateText fallback');
+                    try {
+                        if (onFeedback) onFeedback('Analyzing with backup service...');
+                        const result = await this.generateText(systemPrompt, safeUserPrompt, { max_tokens: 200, temperature: 0.5 }, onFeedback);
+
+                        // Cache the fallback result too
+                        if (result && result.text) {
+                            contextCache.set(domain, { context: result.text, timestamp: Date.now() });
+                        }
+                        return result;
+                    } catch (fallbackError) {
+                        console.error('Complete context analysis failure:', fallbackError);
+                        throw new Error(lastError?.message || 'Context analysis failed');
+                    }
+                },
+
+                /**
+                 * Generates a text response from the AI.
+                 * Primary: Groq (Llama-3.1-8b)
+                 * Fallback: OpenRouter Chain
+                 */
+                async generateText(systemPrompt, userPrompt, options = {}, onFeedback = null) {
+                    const safeUserPrompt = this.truncatePrompt(userPrompt, 15000);
+
+                    // Try Groq first (Speed)
+                    try {
+                        if (onFeedback) onFeedback('Generating with Groq...');
+                        const text = await this.callGroq(systemPrompt, safeUserPrompt, options);
+                        return { text, model: 'groq' };
+                    } catch (groqError) {
+                        console.warn('Groq failed, falling back to OpenRouter chain:', groqError);
+
+                        // Fallback Chain (Reliability)
+                        const fallbackModels = [
+                            'openrouter/auto', // Try auto first (most reliable)
+                            'liquid/lfm-40b:free', // Liquid LFM 40B (Free)
+                            'meta-llama/llama-3-8b-instruct:free', // Older stable llama 3
+                            'google/gemma-2-9b-it:free'
+                        ];
+
+                        for (const model of fallbackModels) {
+                            try {
+                                const modelName = model.includes('auto') ? 'auto' : model.split('/')[1].split(':')[0];
+                                if (onFeedback) onFeedback(`Backup: ${modelName}...`);
+                                const text = await this.callOpenRouter(systemPrompt, safeUserPrompt, { ...options, model });
+                                return { text, model: modelName };
+                            } catch (orError) {
+                                console.warn(`Fallback failed with ${model}:`, orError);
+                            }
+                        }
+
+                        throw new Error('All services unavailable. Please check your internet connection.');
+                    }
+                },
+
+                truncatePrompt(text, maxLen) {
+                    if (!text || text.length <= maxLen) return text;
+                    return text.substring(0, maxLen) + '\n\n... [text truncated to stay within AI limits]';
+                },
+
+                async callGroq(systemPrompt, userPrompt, options) {
+                    // Wrap in rate limiter
+                    return rateLimiter.enqueue(async () => {
+                        const response = await fetch(this.GROQ_API_URL, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Authorization': `Bearer ${this.GROQ_API_KEY}`
+                            },
+                            body: JSON.stringify({
+                                model: options.model || this.GROQ_MODEL,
+                                messages: [
+                                    { role: 'system', content: systemPrompt },
+                                    { role: 'user', content: userPrompt }
+                                ],
+                                max_tokens: options.max_tokens || 4096,
+                                temperature: options.temperature || 0.7,
+                                stream: false
+                            })
+                        });
+
+                        if (!response.ok) {
+                            const errData = await response.json().catch(() => ({}));
+                            let msg = errData.error?.message || response.statusText;
+                            if (response.status === 413) msg = 'Payload Too Large';
+                            throw new Error(`Groq API error: ${response.status} ${msg}`);
+                        }
+
+                        const data = await response.json();
+                        return data.choices?.[0]?.message?.content || '';
+                    });
+                },
+
+                async callOpenRouter(systemPrompt, userPrompt, options) {
+                    // Wrap in rate limiter
+                    return rateLimiter.enqueue(async () => {
+                        const response = await fetch(this.OPENROUTER_API_URL, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Authorization': `Bearer ${this.OPENROUTER_API_KEY}`,
+                                'HTTP-Referer': 'https://learnitab.com', // Required for OpenRouter
+                                'X-Title': 'Learnitab Study AI'
+                            },
+                            body: JSON.stringify({
+                                model: options.model || this.OPENROUTER_MODEL,
+                                messages: [
+                                    { role: 'system', content: systemPrompt },
+                                    { role: 'user', content: userPrompt }
+                                ],
+                                max_tokens: options.max_tokens || 4096,
+                                temperature: options.temperature || 0.7
+                            })
+                        });
+
+                        if (!response.ok) {
+                            const errData = await response.json().catch(() => ({}));
+                            let msg = errData.error?.message || response.statusText;
+                            if (response.status === 413) msg = 'Payload Too Large';
+
+                            // Handle rate limiting specifically
+                            if (response.status === 429) {
+                                console.warn('Rate limit hit, request will be retried after delay');
+                                msg = 'Rate limit exceeded - request queued';
+                            }
+
+                            throw new Error(`OpenRouter API error: ${response.status} ${msg}`);
+                        }
+
+                        const data = await response.json();
+                        return data.choices?.[0]?.message?.content || '';
+                    });
+                }
+            };
+
+            // Make it globally available
+            window.AIService = AIService;
+        })();
+    </script>
+
     <style>
         body {
             color: white;
@@ -20,6 +283,7 @@
             cursor: crosshair;
             font-family: 'Plus Jakarta Sans', sans-serif;
         }
+
         canvas {
             display: block;
             width: 100%;
@@ -29,23 +293,31 @@
             left: 0;
             z-index: 0;
         }
+
         p {
-            color: rgba(255,255,255, 0.5)
+            color: rgba(255, 255, 255, 0.5)
         }
+
         .header {
             /* Remove this class entirely from styles since we'll handle this in sections */
         }
+
         .footer {
             /* Remove this class entirely from styles since we'll handle this in sections */
         }
+
         .description {
             color: gray;
             padding-top: 50px;
         }
-        a, a:hover, a:visited {
+
+        a,
+        a:hover,
+        a:visited {
             color: white;
             text-decoration: none;
         }
+
         .disable-selection {
             -moz-user-select: none;
             -ms-user-select: none;
@@ -53,6 +325,7 @@
             -webkit-user-select: none;
             -webkit-touch-callout: none;
         }
+
         h1::after {
             content: ' Beta';
             font-size: 12px;
@@ -61,6 +334,7 @@
             padding-left: 5px;
             font-weight: 400;
         }
+
         h2::after {
             content: '2';
             font-size: 12px;
@@ -68,10 +342,12 @@
             top: 14px;
             padding-left: 5px;
         }
+
         .btn {
             border-radius: 100px;
             padding: 10px 25px;
         }
+
         .sections-container {
             position: absolute;
             top: 0;
@@ -115,8 +391,10 @@
             height: 100vh;
             overflow-y: auto;
             scroll-snap-type: y mandatory;
-            -ms-overflow-style: none;  /* Hide scrollbar for IE and Edge */
-            scrollbar-width: none;     /* Hide scrollbar for Firefox */
+            -ms-overflow-style: none;
+            /* Hide scrollbar for IE and Edge */
+            scrollbar-width: none;
+            /* Hide scrollbar for Firefox */
         }
 
         /* Hide scrollbar for Chrome, Safari and Opera */
@@ -135,9 +413,11 @@
 
         .features-grid {
             display: grid;
-            grid-template-columns: repeat(2, 1fr);  /* Force 2 columns */
+            grid-template-columns: repeat(2, 1fr);
+            /* Force 2 columns */
             gap: 2.5rem;
-            max-width: 1000px;        /* Reduced max-width for better centering */
+            max-width: 1000px;
+            /* Reduced max-width for better centering */
             margin: 0 auto;
             justify-content: center;
         }
@@ -146,8 +426,10 @@
             display: flex;
             flex-direction: column;
             gap: 1rem;
-            max-width: 450px;         /* Added max-width to cards */
-            margin: 0 auto;           /* Center cards */
+            max-width: 450px;
+            /* Added max-width to cards */
+            margin: 0 auto;
+            /* Center cards */
         }
 
         .feature-image {
@@ -244,7 +526,7 @@
             background: linear-gradient(to right, #fff, #ccc);
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
-            text-shadow: 0 0 30px rgba(0,0,0,0.5);
+            text-shadow: 0 0 30px rgba(0, 0, 0, 0.5);
         }
 
         h2 {
@@ -254,7 +536,7 @@
             background: linear-gradient(to right, #fff, #ccc);
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
-            text-shadow: 0 0 20px rgba(0,0,0,0.5);
+            text-shadow: 0 0 20px rgba(0, 0, 0, 0.5);
         }
 
         h3 {
@@ -262,14 +544,14 @@
             font-weight: 600;
             margin-bottom: 1rem;
             color: rgba(255, 255, 255, 0.9);
-            text-shadow: 0 0 15px rgba(0,0,0,0.5);
+            text-shadow: 0 0 15px rgba(0, 0, 0, 0.5);
         }
 
         p {
             color: rgba(255, 255, 255, 0.8);
             line-height: 1.7;
             font-size: 1.1rem;
-            text-shadow: 0 0 10px rgba(0,0,0,0.3);
+            text-shadow: 0 0 10px rgba(0, 0, 0, 0.3);
         }
 
         .small {
@@ -398,14 +680,19 @@
         }
 
         #features .content-section {
-            max-width: 1200px;        /* Increased section max-width */
-            padding: 0;               /* Remove padding */
-            width: 100%;             /* Full width */
+            max-width: 1200px;
+            /* Increased section max-width */
+            padding: 0;
+            /* Remove padding */
+            width: 100%;
+            /* Full width */
         }
 
         #features h2 {
-            margin-bottom: 1rem;      /* Reduced margin */
-            position: absolute;       /* Position title above cards */
+            margin-bottom: 1rem;
+            /* Reduced margin */
+            position: absolute;
+            /* Position title above cards */
             top: 2rem;
             left: 50%;
             transform: translateX(-50%);
@@ -416,7 +703,8 @@
 
         @media (max-width: 1024px) {
             .features-grid {
-                grid-template-columns: 1fr;  /* Single column on smaller screens */
+                grid-template-columns: 1fr;
+                /* Single column on smaller screens */
             }
         }
 
@@ -424,7 +712,8 @@
             display: grid;
             grid-template-columns: repeat(3, 1fr);
             gap: 2rem;
-            margin: 2rem 0;  /* Reduced from 3rem to 2rem */
+            margin: 2rem 0;
+            /* Reduced from 3rem to 2rem */
         }
 
         .contact-item {
@@ -477,7 +766,8 @@
 
         .cta-section {
             text-align: center;
-            margin-top: 2rem;  /* Reduced from 3rem to 2rem */
+            margin-top: 2rem;
+            /* Reduced from 3rem to 2rem */
         }
 
         .cta-section h3 {
@@ -508,7 +798,8 @@
         }
 
         .section {
-            overflow: hidden; /* Prevent scrolling outside of sections */
+            overflow: hidden;
+            /* Prevent scrolling outside of sections */
         }
 
         .contact-icon img {
@@ -518,19 +809,23 @@
         .contact-section-wrapper {
             display: flex;
             flex-direction: column;
-            gap: 1rem;  /* Add some gap between elements */
+            gap: 1rem;
+            /* Add some gap between elements */
         }
 
         #contact .content-section {
-            padding-top: 1rem;  /* Reduce top padding */
+            padding-top: 1rem;
+            /* Reduce top padding */
         }
 
         #contact h2 {
-            margin-bottom: 1rem;  /* Reduce bottom margin of the heading */
+            margin-bottom: 1rem;
+            /* Reduce bottom margin of the heading */
         }
 
-        #contact > .content-section > p {
-            margin-bottom: 1rem;  /* Reduce margin below the description */
+        #contact>.content-section>p {
+            margin-bottom: 1rem;
+            /* Reduce margin below the description */
         }
 
         .about-wrapper {
@@ -544,7 +839,8 @@
             backdrop-filter: blur(10px);
             border-radius: 1.5rem;
             padding: 2rem;
-            height: auto; /* Remove any fixed height */
+            height: auto;
+            /* Remove any fixed height */
         }
 
         .about-left {
@@ -558,7 +854,8 @@
             padding: 1.25rem;
             border-radius: 1rem;
             border: 1px solid rgba(147, 51, 234, 0.1);
-            height: auto; /* Remove any fixed height */
+            height: auto;
+            /* Remove any fixed height */
         }
 
         .about-text p {
@@ -592,15 +889,18 @@
             font-size: 1.1rem;
             line-height: 1.5;
             display: flex;
-            align-items: flex-start; /* Align to top */
+            align-items: flex-start;
+            /* Align to top */
             gap: 0.5rem;
-            padding-right: 1rem; /* Add some right padding */
+            padding-right: 1rem;
+            /* Add some right padding */
         }
 
         .about-footer {
             text-align: center;
             margin-top: 1rem;
-            padding: 0 1rem 2rem; /* Add bottom padding */
+            padding: 0 1rem 2rem;
+            /* Add bottom padding */
             font-size: 0.95rem;
             line-height: 1.4;
         }
@@ -657,11 +957,13 @@
                 height: 100%;
                 opacity: 0.5;
             }
+
             70% {
                 width: 130%;
                 height: 130%;
                 opacity: 0;
             }
+
             100% {
                 width: 100%;
                 height: 100%;
@@ -789,7 +1091,7 @@
             .highlight-large {
                 font-size: 2rem;
             }
-            
+
             .message-small {
                 font-size: 1.1rem;
             }
@@ -832,6 +1134,7 @@
         }
     </style>
 </head>
+
 <body>
     <div class="cinema-bar-top cinema-bars"></div>
     <div class="cinema-bar-bottom cinema-bars"></div>
@@ -842,13 +1145,12 @@
                 <h1><strong>Learnitab</strong></h1>
                 <p class="small">– Your Learning Journey Starts Here –</p>
                 <div class="button-group">
-                    <a href="https://chromewebstore.google.com/detail/learnitab-your-all-in-one/gpfbhkcbpgghppecgkdnipkmnojaeblj" 
-                       class="btn btn-primary btn-with-icon btn-wave">
+                    <a href="https://chromewebstore.google.com/detail/learnitab-your-all-in-one/gpfbhkcbpgghppecgkdnipkmnojaeblj"
+                        class="btn btn-primary btn-with-icon btn-wave">
                         <i class="fab fa-chrome chrome-icon"></i>
                         Add to Chrome
                     </a>
-                    <a href="https://learnitab.com/app" 
-                       class="btn btn-secondary">
+                    <a href="https://learnitab.com/app" class="btn btn-secondary">
                         Learnitab Opportunity Portal
                     </a>
                 </div>
@@ -863,57 +1165,69 @@
                     <div class="features-page">
                         <div class="features-grid">
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0001.jpg" alt="Time Management" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0001.jpg" alt="Time Management"
+                                    class="feature-image">
                                 <div class="feature-content">
                                     <h3>⏰ Time Management</h3>
-                                    <p>Stay on top of your tasks with our intelligent Todo List and visualize important dates with Countdown Timers.</p>
+                                    <p>Stay on top of your tasks with our intelligent Todo List and visualize important
+                                        dates with Countdown Timers.</p>
                                 </div>
                             </div>
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0002.jpg" alt="Student Tools" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0002.jpg" alt="Student Tools"
+                                    class="feature-image">
                                 <div class="feature-content">
                                     <h3>🎯 Student Tools</h3>
-                                    <p>Access KBBI, Gramatika, Wikipedia, Scientific Calculator, and Pomodoro Timer all in one place for seamless studying.</p>
+                                    <p>Access KBBI, Gramatika, Wikipedia, Scientific Calculator, and Pomodoro Timer all
+                                        in one place for seamless studying.</p>
                                 </div>
                             </div>
                         </div>
                     </div>
-                    
+
                     <!-- Second Scroll -->
                     <div class="features-page">
                         <div class="features-grid">
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0003.jpg" alt="AI Assistance" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0003.jpg" alt="AI Assistance"
+                                    class="feature-image">
                                 <div class="feature-content">
                                     <h3>🤖 AI Assistance</h3>
-                                    <p>Get instant help with research, writing, and problem-solving using integrated ChatGPT and Google Gemini.</p>
+                                    <p>Get instant help with research, writing, and problem-solving using integrated
+                                        ChatGPT and Google Gemini.</p>
                                 </div>
                             </div>
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0004.jpg" alt="Spotify Integration" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0004.jpg"
+                                    alt="Spotify Integration" class="feature-image">
                                 <div class="feature-content">
                                     <h3>🎵 Spotify Integration</h3>
-                                    <p>Access your favorite study playlists without leaving your dashboard, creating the perfect ambiance for productive work.</p>
+                                    <p>Access your favorite study playlists without leaving your dashboard, creating the
+                                        perfect ambiance for productive work.</p>
                                 </div>
                             </div>
                         </div>
                     </div>
-                    
+
                     <!-- Third Scroll -->
                     <div class="features-page">
                         <div class="features-grid">
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0005.jpg" alt="Personalization" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0005.jpg" alt="Personalization"
+                                    class="feature-image">
                                 <div class="feature-content">
                                     <h3>🎨 Personalization</h3>
-                                    <p>Set the perfect mood for your study sessions with customizable backgrounds and choose between Dark/Light Mode for comfort.</p>
+                                    <p>Set the perfect mood for your study sessions with customizable backgrounds and
+                                        choose between Dark/Light Mode for comfort.</p>
                                 </div>
                             </div>
                             <div class="feature-card">
-                                <img src="https://learnitab.com/images/Learnitab_page-0006.jpg" alt="Dual-Mode Interface" class="feature-image">
+                                <img src="https://learnitab.com/images/Learnitab_page-0006.jpg"
+                                    alt="Dual-Mode Interface" class="feature-image">
                                 <div class="feature-content">
                                     <h3>🔄 Dual-Mode Interface</h3>
-                                    <p>Choose between Focus Mode for distraction-free work and Explore Opportunity Mode to discover new possibilities and resources.</p>
+                                    <p>Choose between Focus Mode for distraction-free work and Explore Opportunity Mode
+                                        to discover new possibilities and resources.</p>
                                 </div>
                             </div>
                         </div>
@@ -931,11 +1245,16 @@
                         <div class="about-text-container">
                             <div class="about-text">
                                 <h3 class="purple-text">Our Vision</h3>
-                                <p>To cultivate a generation of <span class="highlight">well-prepared</span>, <span class="highlight">highly skilled</span> graduates who are not just job-ready, but poised to become innovators and leaders in the global marketplace.</p>
+                                <p>To cultivate a generation of <span class="highlight">well-prepared</span>, <span
+                                        class="highlight">highly skilled</span> graduates who are not just job-ready,
+                                    but poised to become innovators and leaders in the global marketplace.</p>
                             </div>
                             <div class="about-text">
                                 <h3 class="purple-text">Our Mission</h3>
-                                <p>To <span class="highlight">empower global students</span> by providing a comprehensive platform that bridges the gap between academic learning and real-world skills. We aim to <span class="highlight">nurture personal growth</span>, enhance productivity, and create pathways to opportunities.</p>
+                                <p>To <span class="highlight">empower global students</span> by providing a
+                                    comprehensive platform that bridges the gap between academic learning and real-world
+                                    skills. We aim to <span class="highlight">nurture personal growth</span>, enhance
+                                    productivity, and create pathways to opportunities.</p>
                             </div>
                         </div>
                     </div>
@@ -1025,7 +1344,7 @@
     <script>
         // Three JS Template
         //----------------------------------------------------------------- BASIC parameters
-        var renderer = new THREE.WebGLRenderer({antialias:true});
+        var renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
 
         if (window.innerWidth > 800) {
@@ -1080,7 +1399,7 @@
         function init() {
             var segments = 2;
             for (var i = 1; i < 100; i++) {
-                var geometry = new THREE.CubeGeometry(1,0,0,segments,segments,segments);
+                var geometry = new THREE.CubeGeometry(1, 0, 0, segments, segments, segments);
                 var material = new THREE.MeshStandardMaterial({
                     color: setTintColor(),
                     wireframe: false,
@@ -1099,38 +1418,38 @@
                 var wire = new THREE.Mesh(geometry, wmaterial);
                 var floor = new THREE.Mesh(geometry, material);
                 var wfloor = new THREE.Mesh(geometry, wmaterial);
-                
+
                 cube.add(wfloor);
                 cube.castShadow = true;
                 cube.receiveShadow = true;
                 cube.rotationValue = 0.1 + Math.abs(mathRandom(8));
-                
+
                 floor.scale.y = 0.05;
                 cube.scale.y = 0.1 + Math.abs(mathRandom(8));
-                
+
                 var cubeWidth = 0.9;
-                cube.scale.x = cube.scale.z = cubeWidth + mathRandom(1-cubeWidth);
+                cube.scale.x = cube.scale.z = cubeWidth + mathRandom(1 - cubeWidth);
                 cube.position.x = Math.round(mathRandom());
                 cube.position.z = Math.round(mathRandom());
-                
+
                 floor.position.set(cube.position.x, 0, cube.position.z);
-                
+
                 town.add(floor);
                 town.add(cube);
             }
 
             // Particular
-            var gmaterial = new THREE.MeshToonMaterial({color:0xFFFF00, side:THREE.DoubleSide});
+            var gmaterial = new THREE.MeshToonMaterial({ color: 0xFFFF00, side: THREE.DoubleSide });
             var gparticular = new THREE.CircleGeometry(0.01, 3);
             var aparticular = 5;
-            
+
             for (var h = 1; h < 300; h++) {
                 var particular = new THREE.Mesh(gparticular, gmaterial);
                 particular.position.set(mathRandom(aparticular), mathRandom(aparticular), mathRandom(aparticular));
                 particular.rotation.set(mathRandom(), mathRandom(), mathRandom());
                 smoke.add(particular);
             }
-            
+
             var pmaterial = new THREE.MeshPhongMaterial({
                 color: 0x000000,
                 side: THREE.DoubleSide,
@@ -1139,7 +1458,7 @@
                 opacity: 0.9,
                 transparent: true
             });
-            var pgeometry = new THREE.PlaneGeometry(60,60);
+            var pgeometry = new THREE.PlaneGeometry(60, 60);
             var pelement = new THREE.Mesh(pgeometry, pmaterial);
             pelement.rotation.x = -90 * Math.PI / 180;
             pelement.position.y = -0.001;
@@ -1191,7 +1510,7 @@
         lightFront.shadow.mapSize.width = 6000;
         lightFront.shadow.mapSize.height = lightFront.shadow.mapSize.width;
         lightFront.penumbra = 0.1;
-        lightBack.position.set(0,6,0);
+        lightBack.position.set(0, 6, 0);
 
         smoke.position.y = 2;
 
@@ -1208,24 +1527,24 @@
 
         //----------------------------------------------------------------- LINES world
         function createCars(cScale = 2, cPos = 20, cColor = 0xFFFF00) {
-            var cMat = new THREE.MeshToonMaterial({color:cColor, side:THREE.DoubleSide});
-            var cGeo = new THREE.CubeGeometry(1, cScale/40, cScale/40);
+            var cMat = new THREE.MeshToonMaterial({ color: cColor, side: THREE.DoubleSide });
+            var cGeo = new THREE.CubeGeometry(1, cScale / 40, cScale / 40);
             var cElem = new THREE.Mesh(cGeo, cMat);
             var cAmp = 3;
-            
+
             if (createCarPos) {
                 createCarPos = false;
                 cElem.position.x = -cPos;
                 cElem.position.z = (mathRandom(cAmp));
-                TweenMax.to(cElem.position, 3, {x:cPos, repeat:-1, yoyo:true, delay:mathRandom(3)});
+                TweenMax.to(cElem.position, 3, { x: cPos, repeat: -1, yoyo: true, delay: mathRandom(3) });
             } else {
                 createCarPos = true;
                 cElem.position.x = (mathRandom(cAmp));
                 cElem.position.z = -cPos;
                 cElem.rotation.y = 90 * Math.PI / 180;
-                TweenMax.to(cElem.position, 5, {z:cPos, repeat:-1, yoyo:true, delay:mathRandom(3), ease:Power1.easeInOut});
+                TweenMax.to(cElem.position, 5, { z: cPos, repeat: -1, yoyo: true, delay: mathRandom(3), ease: Power1.easeInOut });
             }
-            
+
             cElem.receiveShadow = true;
             cElem.castShadow = true;
             cElem.position.y = Math.abs(mathRandom(5));
@@ -1247,14 +1566,14 @@
         function animate() {
             var time = Date.now() * 0.00005;
             requestAnimationFrame(animate);
-            
+
             // Get current section
             const currentScrollSection = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
             const isInFooter = currentScrollSection.closest('#footer');
-            
+
             if (isInFooter && !isTransitioning) {
                 isTransitioning = true;
-                
+
                 // Transition fog color to black
                 TweenMax.to(scene.fog.color, 1, {
                     r: new THREE.Color(footerFogColor).r,
@@ -1266,7 +1585,7 @@
                     g: new THREE.Color(footerFogColor).g,
                     b: new THREE.Color(footerFogColor).b
                 });
-                
+
                 // Transition building colors to dark navy
                 town.children.forEach(building => {
                     if (building.material) {
@@ -1277,21 +1596,21 @@
                         });
                     }
                 });
-                
+
                 // Transition camera position only, without flipping
                 TweenMax.to(camera.position, 1, {
                     y: 4,
                     z: 18
                 });
-                
+
                 // Remove the flipping, just adjust position slightly
                 TweenMax.to(city.position, 1, {
                     y: 2  // Reduced from 6 to 2 since we're not flipping
                 });
-                
+
             } else if (!isInFooter && isTransitioning) {
                 isTransitioning = false;
-                
+
                 // Transition back to normal colors
                 TweenMax.to(scene.fog.color, 1, {
                     r: new THREE.Color(normalFogColor).r,
@@ -1303,7 +1622,7 @@
                     g: new THREE.Color(normalFogColor).g,
                     b: new THREE.Color(normalFogColor).b
                 });
-                
+
                 // Transition building colors back
                 town.children.forEach(building => {
                     if (building.material) {
@@ -1314,19 +1633,19 @@
                         });
                     }
                 });
-                
+
                 // Transition camera and city back
                 TweenMax.to(camera.position, 1, {
                     y: 2,
                     z: 14
                 });
-                
+
                 // Remove the scale flip, just reset position
                 TweenMax.to(city.position, 1, {
                     y: 0
                 });
             }
-            
+
             // Regular rotation only when not in footer
             if (!isInFooter) {
                 city.rotation.y -= ((mouse.x * 8) - camera.rotation.y) * uSpeed;
@@ -1334,7 +1653,7 @@
                 if (city.rotation.x < -0.05) city.rotation.x = -0.05;
                 else if (city.rotation.x > 1) city.rotation.x = 1;
             }
-            
+
             camera.lookAt(city.position);
             renderer.render(scene, camera);
         }
@@ -1344,7 +1663,7 @@
         init();
         animate();
 
-        document.addEventListener('DOMContentLoaded', function() {
+        document.addEventListener('DOMContentLoaded', function () {
             const sections = document.querySelectorAll('.section');
             const navDots = document.querySelectorAll('.nav-dot');
             const featuresSection = document.getElementById('features');
@@ -1360,20 +1679,20 @@
 
             const aboutSection = document.getElementById('about');
             const aboutContainer = document.querySelector('.about-container');
-            
-            window.addEventListener('wheel', function(e) {
+
+            window.addEventListener('wheel', function (e) {
                 const currentScrollSection = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
                 isInFeatures = currentScrollSection.closest('#features');
                 const isInAbout = currentScrollSection.closest('#about');
-                
+
                 if (isInFeatures) {
                     e.preventDefault();
-                    
+
                     const featuresPages = featuresContainer.querySelectorAll('.features-page');
                     const scrollAmount = featuresContainer.scrollTop;
                     const pageHeight = featuresContainer.clientHeight;
                     const totalHeight = pageHeight * (featuresPages.length - 1);
-                    
+
                     if (e.deltaY > 0) { // Scrolling down
                         if (scrollAmount < totalHeight) {
                             featuresContainer.scrollBy({
@@ -1401,12 +1720,12 @@
                     }
                 } else if (isInAbout) {
                     e.preventDefault();
-                    
+
                     const aboutPages = aboutContainer.querySelectorAll('.about-page');
                     const scrollAmount = aboutContainer.scrollTop;
                     const pageHeight = aboutContainer.clientHeight;
                     const totalHeight = pageHeight * (aboutPages.length - 1);
-                    
+
                     if (e.deltaY > 0) { // Scrolling down
                         if (scrollAmount < totalHeight) {
                             aboutContainer.scrollBy({
@@ -1435,7 +1754,7 @@
                 } else {
                     // Normal section jumping for other sections
                     if (isScrolling) return;
-                    
+
                     isScrolling = true;
                     setTimeout(() => isScrolling = false, 1000);
 
@@ -1455,7 +1774,7 @@
                     currentSection = index;
                     sections[currentSection].scrollIntoView({ behavior: 'smooth' });
                     updateNavDots(currentSection);
-                    
+
                     // Add or remove cinema bars based on section
                     if (index === 0) { // Hero section
                         body.classList.add('show-cinema-bars');
@@ -1472,7 +1791,7 @@
             // Show cinema bars initially
             body.classList.add('show-cinema-bars');
 
-            sectionsContainer.addEventListener('scroll', function() {
+            sectionsContainer.addEventListener('scroll', function () {
                 const currentSection = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
                 const isInHero = currentSection.closest('#hero');
 
@@ -1484,7 +1803,7 @@
             });
 
             // Update the wheel event handler to also handle cinema bars
-            window.addEventListener('wheel', function(e) {
+            window.addEventListener('wheel', function (e) {
                 const currentScrollSection = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
                 const isInHero = currentScrollSection.closest('#hero');
 
@@ -1499,4 +1818,5 @@
         });
     </script>
 </body>
+
 </html>
